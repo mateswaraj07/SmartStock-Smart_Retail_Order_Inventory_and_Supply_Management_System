@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+frontend/dist/
+.vscode/
+.idea/
+Thumbs.db
+*.zip
+*.dump
+*.bak
+*.sqlite3
