@@ -209,3 +209,15 @@ export function OwnerReorders() {
   );
 }
 
+// ============================================================ REPORTS
+export function OwnerReports() {
+  const [kind, setKind] = useState("stock");
+  const kinds = [["stock", "Stock"], ["movement", "Stock movement"], ["requests", "Reorder requests"], ["payments", "Supplier payments"]];
+  const res = useFetch(`/reports/${kind}/`, [kind]);
+  return (
+    <Page title="Reports" actions={<button className="btn btn-outline-success btn-sm" onClick={() => download(`/reports/${kind}/?format=csv`, `${kind}-report.csv`)}><i className="bi bi-filetype-csv" /> Export CSV</button>}>
+      <Tabs tabs={kinds.map((k) => k[1])} value={kinds.find((k) => k[0] === kind)[1]} onChange={(l) => setKind(kinds.find((k) => k[1] === l)[0])} />
+      <div className="card"><Async res={res}>{(d) => d.rows.length ? <Table head={d.headers}>{d.rows.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j}>{c ?? "-"}</td>)}</tr>)}</Table> : <Empty text="No data." />}</Async></div>
+    </Page>
+  );
+}
