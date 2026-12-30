@@ -1,6 +1,31 @@
 import { useState } from "react";
 import { api } from "../api";
-import { act, Async, Badge, Empty, Field, Modal, money, Page, qty, Stat, Table, useFetch, when } from "../ui";
+import { Async, Badge, Empty, ErrorBanner, FormField, Modal, Num, Page, Stat, Table, act, ic, money, qty, runForm, useFetch, useFormState, when } from "../ui";
+import { REQUEST_PRIORITY } from "../constants";
+import { first, rules } from "../validation";
+
+// One dialog for the two supplier steps that need input: "accept" (quote a rate) and "deliver" (enter the supplied quantity)
+function ActionDialog({ dlg, onClose, onDone }) {
+  const { req, action } = dlg;
+  const [v, setV] = useState(action === "accept" ? String(req.unit_rate) : String(Number(req.requested_qty)));
+  const form = useFormState(() => (action === "accept"
+    ? { value: first(rules.required(v, "Rate"), rules.nonNegative(v, "Rate"), rules.decimals(v, 2, "Rate")) }
+    : { value: first(rules.positive(v, "Supplied quantity"), rules.decimals(v, 3, "Supplied quantity")) }));
+  const save = () => form.submit(() => runForm(
+    () => api.post(`/reorders/${req.id}/${action}/`, action === "accept" ? { unit_rate: v } : { supplied_qty: v }),
+    action === "accept" ? "Request accepted" : "Marked as delivered", onDone, form.setServer));
+  return (
+    <Modal title={`${action === "accept" ? "Accept request" : "Delivery details"} · ${req.request_no}`} onClose={onClose}>
+      <ErrorBanner msg={form.banner} />
+      <p className="small">{req.shop_name} · {req.product_name} · requested {qty(req.requested_qty)} {req.unit}</p>
+      <FormField label={action === "accept" ? `Your rate (₹ per ${req.unit}): the shop is billed at this rate` : `Supplied quantity (requested ${qty(req.requested_qty)} ${req.unit})`} required error={form.err("value")}
+        hint={action === "deliver" ? "It may be less than the requested quantity." : undefined}>
+        <input type="number" step={action === "accept" ? "0.01" : "0.001"} className={ic(form.err("value"))} value={v} onChange={(e) => setV(e.target.value)} /></FormField>
+      <div className="small text-muted mb-3">Stock is added to the shop only after the owner confirms the received quantity. The bill is created at that point.</div>
+      <div className="d-flex justify-content-end gap-2"><button className="btn btn-light" onClick={onClose}>Cancel</button><button className="btn btn-primary" onClick={save}>Confirm</button></div>
+    </Modal>
+  );
+}
 
 export function SupplierPage() {
   const [tab, setTab] = useState("Requests");
@@ -9,11 +34,11 @@ export function SupplierPage() {
   const all = useFetch("/reorders/");
   const pays = useFetch("/payments/");
   const sum = useFetch("/payments/summary/");
-  const [dlg, setDlg] = useState(null); // {req, action}
-  const [f, setF] = useState({});
+  const [dlg, setDlg] = useState(null); // { req, action }
   const reload = () => { res.reload(); all.reload(); pays.reload(); sum.reload(); setDlg(null); };
-  const run = (req, action, body = {}) => act(() => api.post(`/reorders/${req.id}/${action}/`, body), "Updated", reload);
+  const run = (req, action) => act(() => api.post(`/reorders/${req.id}/${action}/`, {}), "Updated", reload);
   const count = (s) => all.data?.filter((r) => r.status === s).length ?? 0;
+  const priority = (s) => REQUEST_PRIORITY.findIndex((p) => p.status === s);   // 0 = look at it first
   return (
     <Page title="Supply requests & payments">
       <div className="row g-3 mb-3">
@@ -34,20 +59,22 @@ export function SupplierPage() {
       <ul className="nav nav-pills mb-3">{["Requests", "Payments"].map((t) => <li key={t} className="nav-item"><button className={`nav-link ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>{t}</button></li>)}</ul>
 
       {tab === "Requests" && <>
-        <select className="form-select mb-3" style={{ maxWidth: 240 }} value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">All requests</option>{["PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED", "RECEIVED", "REJECTED"].map((s) => <option key={s}>{s}</option>)}</select>
+        {/* the dropdown lists the statuses in the order a supplier should deal with them (see REQUEST_PRIORITY in constants.js) */}
+        <select className="form-select mb-3" style={{ maxWidth: 360 }} value={status} onChange={(e) => setStatus(e.target.value)}>
+          <option value="">All requests (most urgent first)</option>
+          {REQUEST_PRIORITY.map((p, i) => <option key={p.status} value={p.status}>{i + 1}. {p.label}{p.hint ? `: ${p.hint}` : ""} ({count(p.status)})</option>)}</select>
         <div className="card"><Async res={res}>{(list) => list.length ? (
           <Table head={["Request", "Shop", "Product", "Requested", "Supplied", "Rate", "Status", "Bill", "Payment", "Date", "Action"]}>
-            {list.map((r) => (
-              <tr key={r.id}><td>{r.request_no}</td><td>{r.shop_name}</td><td>{r.product_name}</td><td>{qty(r.requested_qty)} {r.unit}</td>
-                <td>{r.supplied_qty ? `${qty(r.supplied_qty)} ${r.unit}` : "-"}</td><td>{Number(r.unit_rate) ? money(r.unit_rate) : "-"}</td><td><Badge s={r.status} /></td>
+            {[...list].sort((a, b) => priority(a.status) - priority(b.status) || b.id - a.id).map((r) => (
+              <tr key={r.id}><td>{r.request_no}</td><td>{r.shop_name}</td><td>{r.product_name}</td><td><Num v={r.requested_qty} unit={r.unit} /></td>
+                <td><Num v={r.supplied_qty} unit={r.unit} /></td><td>{Number(r.unit_rate) ? money(r.unit_rate) : "-"}</td><td><Badge s={r.status} /></td>
                 <td>{r.status === "RECEIVED" ? money(r.bill_amount) : "-"}</td><td>{r.payment_status !== "NOT_BILLED" ? <Badge s={r.payment_status} /> : "-"}</td>
                 <td className="text-nowrap">{when(r.request_date)}</td>
                 <td className="text-nowrap">
-                  {r.status === "PENDING" && <><button className="btn btn-sm btn-success me-1" onClick={() => { setF({ unit_rate: r.unit_rate }); setDlg({ req: r, action: "accept" }); }}>Accept</button>
+                  {r.status === "PENDING" && <><button className="btn btn-sm btn-success me-1" onClick={() => setDlg({ req: r, action: "accept" })}>Accept</button>
                     <button className="btn btn-sm btn-outline-danger" onClick={() => run(r, "reject")}>Reject</button></>}
                   {r.status === "ACCEPTED" && <button className="btn btn-sm btn-primary" onClick={() => run(r, "dispatch")}>Mark dispatched</button>}
-                  {r.status === "DISPATCHED" && <button className="btn btn-sm btn-primary" onClick={() => { setF({ supplied_qty: r.requested_qty }); setDlg({ req: r, action: "deliver" }); }}>Mark delivered</button>}
+                  {r.status === "DISPATCHED" && <button className="btn btn-sm btn-primary" onClick={() => setDlg({ req: r, action: "deliver" })}>Mark delivered</button>}
                   {r.status === "DELIVERED" && <span className="small text-muted">Awaiting shop confirmation</span>}
                 </td></tr>))}
           </Table>) : <Empty text="No requests." />}</Async></div></>}
@@ -64,14 +91,7 @@ export function SupplierPage() {
           <div className="card mt-3"><div className="card-header bg-white fw-semibold">Balance receivable by shop</div>
             <Table head={["Shop", "Billed", "Received", "Balance remaining"]}>{s.by_party.map((x) => <tr key={x.name}><td>{x.name}</td><td>{money(x.billed)}</td><td>{money(x.paid)}</td><td className={Number(x.due) > 0 ? "text-danger fw-bold" : ""}>{money(x.due)}</td></tr>)}</Table></div>)}</Async></>}
 
-      {dlg && (
-        <Modal title={`${dlg.action === "accept" ? "Accept request" : "Delivery details"} · ${dlg.req.request_no}`} onClose={() => setDlg(null)}>
-          <p className="small">{dlg.req.shop_name} · {dlg.req.product_name} · requested {qty(dlg.req.requested_qty)} {dlg.req.unit}</p>
-          {dlg.action === "accept" && <Field label={`Your rate (₹ per ${dlg.req.unit}): the shop is billed at this rate`}><input type="number" step="0.01" className="form-control" value={f.unit_rate} onChange={(e) => setF({ ...f, unit_rate: e.target.value })} /></Field>}
-          {dlg.action === "deliver" && <Field label={`Supplied quantity (requested ${qty(dlg.req.requested_qty)} ${dlg.req.unit})`}><input type="number" step="0.001" className="form-control" value={f.supplied_qty} onChange={(e) => setF({ ...f, supplied_qty: e.target.value })} /></Field>}
-          <div className="small text-muted mb-2">Stock is added to the shop only after the owner confirms the received quantity. The bill is created at that point.</div>
-          <button className="btn btn-primary" onClick={() => run(dlg.req, dlg.action, f)}>Confirm</button>
-        </Modal>)}
+      {dlg && <ActionDialog dlg={dlg} onClose={() => setDlg(null)} onDone={reload} />}
     </Page>
   );
 }
