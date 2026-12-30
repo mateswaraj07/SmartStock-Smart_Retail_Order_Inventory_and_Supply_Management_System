@@ -11,3 +11,14 @@ body { background: #f4f6fb; overflow-x: hidden; }
 .search-pop { position: absolute; z-index: 1060; background: #fff; width: min(360px, 92vw); max-height: 60vh; overflow: auto; }
 @media print { .no-print, nav { display: none !important; } body { background: #fff; } }
 @media (max-width: 576px) { .container-fluid { padding-left: 10px; padding-right: 10px; } h4 { font-size: 1.15rem; } }
+/* forms and dialogs: solid white background (the Bootstrap modal variables are not defined outside a .modal) */
+.modal-backdrop-lite .modal-content { background: #fff; border: 0; border-radius: 14px; box-shadow: 0 10px 40px rgba(0,0,0,.3); }
+.modal-backdrop-lite .modal-header, .modal-backdrop-lite .modal-body { background: #fff; }
+form.card, .card-body { background: #fff; }
+.form-control, .form-select { background-color: #fff; }
+/* numbers in tables: tabular digits, right aligned whole part, fixed boxes for decimals and unit */
+.table td, .table th { font-variant-numeric: tabular-nums; }
+.numv { display: inline-flex; align-items: baseline; justify-content: flex-end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.numv .ni { text-align: right; }
+.numv .nf { display: inline-block; min-width: 3ch; text-align: left; }
+.numv .nu { display: inline-block; min-width: 5.2ch; text-align: left; padding-left: .45em; color: #6c757d; font-size: .85em; }
