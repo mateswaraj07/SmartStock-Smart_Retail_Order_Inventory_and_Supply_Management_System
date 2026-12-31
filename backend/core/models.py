@@ -1,5 +1,10 @@
-"""The 8 tables of SmartStock (see the ER diagram):
-Master, ShopOwner, Supplier, Product, Bag, ReorderRequest, SupplierPayment, StockTransaction."""
+"""The 7 tables of SmartStock (see the ER diagram):
+ShopOwner, Supplier, Product, Bag, ReorderRequest, SupplierPayment, StockTransaction.
+
+Relationships:  ShopOwner SELLS Product        Supplier SUPPLIES Product
+                Product STORED_IN Bag          Product RECEIVES ReorderRequest
+                ReorderRequest HAS SupplierPayment     Bag RECORDS StockTransaction
+"""
 from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import models
@@ -8,19 +13,12 @@ from django.db.models import Sum
 QTY = dict(max_digits=12, decimal_places=3)
 MONEY = dict(max_digits=12, decimal_places=2)
 
-
-class Master(models.Model):
-    """Code table. Holds every list of allowed values: product category, unit,
-    bag status, request status, payment method and stock transaction type."""
-    master_type = models.CharField(max_length=30, db_index=True)
-    master_code = models.CharField(max_length=30)
-    master_value = models.CharField(max_length=80)
-
-    class Meta:
-        unique_together = ("master_type", "master_code")
-
-    def __str__(self):
-        return f"{self.master_type}: {self.master_value}"
+UNITS = [("KG", "KG"), ("LITRE", "Litre"), ("PACK", "Pack"), ("PCS", "Pieces")]
+BAG_STATUS = [("AVAILABLE", "Available"), ("ACTIVE", "Active"), ("EMPTY", "Empty")]
+REQUEST_STATUS = [("DRAFT", "Draft"), ("PENDING", "Pending"), ("ACCEPTED", "Accepted"), ("REJECTED", "Rejected"), ("DISPATCHED", "Dispatched"),
+                  ("DELIVERED", "Delivered"), ("RECEIVED", "Received"), ("CANCELLED", "Cancelled")]
+PAYMENT_METHODS = [("CASH", "Cash"), ("UPI", "UPI"), ("BANK_TRANSFER", "Bank transfer"), ("CHEQUE", "Cheque")]
+TXN_TYPES = [("STOCK_RECEIVED", "Stock received"), ("STOCK_ADJUSTMENT", "Stock adjustment"), ("BAG_ACTIVATED", "Bag activated"), ("BAG_EMPTY", "Bag empty")]
 
 
 class ShopOwner(models.Model):
@@ -44,13 +42,13 @@ class Supplier(models.Model):
 
 
 class Product(models.Model):
-    owner = models.ForeignKey(ShopOwner, on_delete=models.CASCADE, related_name="products")      # SELLS
+    owner = models.ForeignKey(ShopOwner, on_delete=models.CASCADE, related_name="products")                            # SELLS
     supplier = models.ForeignKey(Supplier, on_delete=models.SET_NULL, null=True, blank=True, related_name="products")  # SUPPLIES
-    category = models.ForeignKey(Master, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")          # CATEGORISES
     product_name = models.CharField(max_length=120)
+    category = models.CharField(max_length=60, blank=True)    # Grocery, Oil, ... or a new one typed with "Others"
     selling_price = models.DecimalField(**MONEY)
-    cost_price = models.DecimalField(**MONEY, default=0)     # rate paid to the supplier
-    unit = models.CharField(max_length=10, default="KG")      # value from Master (UNIT)
+    cost_price = models.DecimalField(**MONEY, default=0)      # rate paid to the supplier
+    unit = models.CharField(max_length=10, choices=UNITS, default="KG")
     min_stock = models.DecimalField(**QTY, default=0)
     reorder_qty = models.DecimalField(**QTY, default=0)
     is_active = models.BooleanField(default=True)             # deactivate, never delete (keeps history)
@@ -64,16 +62,17 @@ class Bag(models.Model):
     bag_code = models.CharField(max_length=20)                # e.g. SUG-001
     initial_qty = models.DecimalField(**QTY)
     current_qty = models.DecimalField(**QTY)
-    status = models.CharField(max_length=10, default="AVAILABLE", db_index=True)  # Master (BAG_STATUS)
+    status = models.CharField(max_length=10, choices=BAG_STATUS, default="AVAILABLE", db_index=True)
 
     class Meta:
         unique_together = ("product", "bag_code")
 
 
 class ReorderRequest(models.Model):
-    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="requests")            # RESTOCKED_BY
+    """Created automatically as a DRAFT when stock is low. The owner confirms and sends it to a supplier."""
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="requests")            # RECEIVES
     request_date = models.DateTimeField(auto_now_add=True)
-    status = models.CharField(max_length=12, default="PENDING", db_index=True)  # Master (REQUEST_STATUS)
+    status = models.CharField(max_length=12, choices=REQUEST_STATUS, default="DRAFT", db_index=True)
     requested_qty = models.DecimalField(**QTY)
     supplied_qty = models.DecimalField(**QTY, null=True, blank=True)   # what the supplier says it delivered
     received_qty = models.DecimalField(**QTY, null=True, blank=True)   # what the owner actually received
@@ -104,9 +103,9 @@ class ReorderRequest(models.Model):
 
 
 class SupplierPayment(models.Model):
-    request = models.ForeignKey(ReorderRequest, on_delete=models.PROTECT, related_name="payments")     # PAID_BY
+    request = models.ForeignKey(ReorderRequest, on_delete=models.PROTECT, related_name="payments")     # HAS
     payment_date = models.DateTimeField(auto_now_add=True, db_index=True)
-    payment_method = models.CharField(max_length=15)          # Master (PAYMENT_METHOD)
+    payment_method = models.CharField(max_length=15, choices=PAYMENT_METHODS)
     amount_paid = models.DecimalField(**MONEY)
     reference_no = models.CharField(max_length=60, blank=True)
     balance_remaining = models.DecimalField(**MONEY)          # bill still unpaid after this payment
@@ -122,9 +121,9 @@ class SupplierPayment(models.Model):
 
 class StockTransaction(models.Model):
     """Ledger of every stock change. Rows are never edited or deleted."""
-    bag = models.ForeignKey(Bag, on_delete=models.PROTECT, related_name="transactions")                # LOGGED_IN
+    bag = models.ForeignKey(Bag, on_delete=models.PROTECT, related_name="transactions")                # RECORDS
     txn_date = models.DateTimeField(auto_now_add=True, db_index=True)
-    txn_type = models.CharField(max_length=20, db_index=True)  # Master (TXN_TYPE)
+    txn_type = models.CharField(max_length=20, choices=TXN_TYPES, db_index=True)
     quantity = models.DecimalField(**QTY)                      # + added, - removed
     qty_before = models.DecimalField(**QTY)                    # product stock before
     qty_after = models.DecimalField(**QTY)                     # product stock after
