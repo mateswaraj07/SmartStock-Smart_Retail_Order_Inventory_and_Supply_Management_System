@@ -1,7 +1,12 @@
 import axios from "axios";
+import { mockAdapter } from "./mock/mockApi.js";
 
 export const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 export const api = axios.create({ baseURL: API + "/api" });
+
+// DEMO MODE: with VITE_DEMO_MODE=true every request is answered by the in-browser demo backend (src/mock/mockApi.js)
+export const DEMO = import.meta.env.VITE_DEMO_MODE === "true";
+if (DEMO) api.defaults.adapter = mockAdapter;
 
 // attach the JWT to every request
 api.interceptors.request.use((c) => {
