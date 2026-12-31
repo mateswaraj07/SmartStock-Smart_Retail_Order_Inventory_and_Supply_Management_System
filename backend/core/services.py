@@ -1,4 +1,4 @@
-"""Business rules: stock bags, low stock, supplier reorder, receipt, bill and payment.
+"""Business rules: stock bags, low stock, reorder requests, receipt, bill and payment.
 Every important operation runs inside a database transaction."""
 import re
 from decimal import Decimal, ROUND_HALF_UP
@@ -7,9 +7,15 @@ from django.db import transaction
 from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
-from .models import Bag, Master, Product, ReorderRequest, StockTransaction, SupplierPayment
+from .models import Bag, Product, ReorderRequest, StockTransaction, Supplier, SupplierPayment
 
-OPEN = ["PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED"]  # a request is "open" until it is received or rejected
+# Fixed lists of allowed values (there is no separate table for them)
+UNITS = ["KG", "LITRE", "PACK", "PCS"]
+PAYMENT_METHODS = ["CASH", "UPI", "BANK_TRANSFER", "CHEQUE"]
+DEFAULT_CATEGORIES = ["Grocery", "Oil", "Beverages", "Snacks"]
+# A request is "open" until it is received, rejected or cancelled. DRAFT = created by the system, waiting for the owner to confirm.
+OPEN = ["DRAFT", "PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED"]
+SUPPLIER_VISIBLE = ["PENDING", "ACCEPTED", "REJECTED", "DISPATCHED", "DELIVERED", "RECEIVED"]   # a supplier never sees drafts
 
 
 def D(v):
@@ -19,10 +25,9 @@ def D(v):
         raise ValidationError("Enter a valid number.")
 
 
-def check_master(mtype, code, field="value"):
-    """A value such as a status or payment method must exist in the Master table."""
-    if not Master.objects.filter(master_type=mtype, master_code=code).exists():
-        raise ValidationError({field: f"'{code}' is not a valid {mtype.replace('_', ' ').lower()}."})
+def check_choice(value, allowed, field, label):
+    if value not in allowed:
+        raise ValidationError({field: f"'{value}' is not a valid {label}."})
 
 
 # ------------------------------------------------------------------ stock
@@ -38,8 +43,7 @@ def stock_level(product, total=None):
 
 
 def _log(bag, txn_type, qty, before, after, remarks=""):
-    return StockTransaction.objects.create(bag=bag, txn_type=txn_type, quantity=qty, qty_before=before,
-                                           qty_after=after, remarks=remarks)
+    return StockTransaction.objects.create(bag=bag, txn_type=txn_type, quantity=qty, qty_before=before, qty_after=after, remarks=remarks)
 
 
 def next_bag_code(product):
@@ -123,24 +127,56 @@ def adjust_stock(product, qty, reason, remarks):
         check_low_stock(product)
 
 
-# ------------------------------------------------------------------ reorder
+# ------------------------------------------------------------------ reorder requests
 def check_low_stock(product):
-    """Low stock creates a reorder request for the product's supplier (no duplicate open requests)."""
+    """Low stock creates a DRAFT reorder request automatically (only one open request per product).
+    The owner then confirms it and chooses the supplier it is sent to."""
     if not product.is_active or stock_level(product) == "OK":
         return
-    if product.supplier and product.reorder_qty > 0 and not product.requests.filter(status__in=OPEN).exists():
+    if product.reorder_qty > 0 and not product.requests.filter(status__in=OPEN).exists():
         create_reorder(product, product.reorder_qty)
 
 
 def create_reorder(product, qty):
+    """Creates a DRAFT. Nothing reaches a supplier until the owner confirms it (confirm_request)."""
     if product.requests.filter(status__in=OPEN).exists():
         raise ValidationError("An open reorder request already exists for this product.")
-    if not product.supplier:
-        raise ValidationError("Assign a supplier to this product first.")
     qty = D(qty)
     if qty <= 0:
         raise ValidationError("Quantity must be greater than zero.")
-    return ReorderRequest.objects.create(product=product, requested_qty=qty, unit_rate=product.cost_price)
+    return ReorderRequest.objects.create(product=product, status="DRAFT", requested_qty=qty, unit_rate=product.cost_price)
+
+
+@transaction.atomic
+def confirm_request(req, supplier_id, qty=None):
+    """The owner confirms the draft and chooses the supplier. The request becomes PENDING and the supplier can see it."""
+    req = ReorderRequest.objects.select_for_update().get(pk=req.pk)
+    if req.status != "DRAFT":
+        raise ValidationError("Only a draft request can be confirmed and sent.")
+    if not supplier_id:
+        raise ValidationError({"supplier": "Choose the supplier to send this request to."})
+    supplier = Supplier.objects.filter(pk=supplier_id).first()
+    if supplier is None:
+        raise ValidationError({"supplier": "Choose a valid supplier."})
+    if qty not in (None, ""):
+        q = D(qty)
+        if q <= 0:
+            raise ValidationError({"quantity": "Quantity must be greater than zero."})
+        req.requested_qty = q
+    product = req.product
+    product.supplier = supplier          # the chosen supplier becomes the product's supplier (SUPPLIES)
+    product.save()
+    req.unit_rate = product.cost_price
+    req.status = "PENDING"
+    req.save()
+
+
+@transaction.atomic
+def cancel_request(req):
+    if req.status != "DRAFT":
+        raise ValidationError("Only a draft request can be cancelled.")
+    req.status = "CANCELLED"
+    req.save()
 
 
 @transaction.atomic
@@ -158,10 +194,10 @@ def supplier_action(req, action, supplied_qty=None, unit_rate=None):
             raise ValidationError("Rate cannot be negative.")
         req.unit_rate = rate  # the supplier quotes its rate
     if action == "deliver":
-        qty = D(supplied_qty)
-        if qty <= 0:
+        q = D(supplied_qty)
+        if q <= 0:
             raise ValidationError("Enter the supplied quantity.")
-        req.supplied_qty = qty
+        req.supplied_qty = q
     req.status = new
     req.save()  # NOTE: the shop's stock is NOT changed here; only the owner can do that
 
@@ -191,7 +227,7 @@ def pay_supplier(req, amount, method, reference=""):
     due = req.due_amount
     if amount > due:
         raise ValidationError(f"The amount is more than the balance due (Rs. {due}).")
-    check_master("PAYMENT_METHOD", method, "payment_method")
+    check_choice(method, PAYMENT_METHODS, "payment_method", "payment method")
     if method != "CASH" and not (reference or "").strip():
         raise ValidationError("Enter the UPI / bank / cheque reference number.")
     return SupplierPayment.objects.create(request=req, payment_method=method, amount_paid=amount,
@@ -206,33 +242,38 @@ def confirm_payment(pay):
     pay.save()
 
 
-# ------------------------------------------------------------------ alerts (replace a notification table)
+# ------------------------------------------------------------------ alerts (built from live data; no notification table)
+# Every alert has a "key". The browser remembers which keys the user marked as read; when the situation changes the key changes
+# and the alert shows up as unread again.
 def owner_alerts(owner):
     out = []
     for p in owner.products.filter(is_active=True):
         lvl = stock_level(p)
         if lvl != "OK":
-            out.append({"type": lvl, "title": "CRITICAL STOCK" if lvl == "CRITICAL" else "LOW STOCK",
+            out.append({"key": f"low:{p.id}:{lvl}", "type": lvl, "title": "CRITICAL STOCK" if lvl == "CRITICAL" else "LOW STOCK",
                         "message": f"{p.product_name}: {total_stock(p)} {p.unit} left (minimum {p.min_stock})."})
     for r in ReorderRequest.objects.filter(product__owner=owner).select_related("product"):
-        if r.status == "DELIVERED":
-            out.append({"type": "ACTION", "title": "Confirm received stock",
+        if r.status == "DRAFT":
+            out.append({"key": f"draft:{r.id}", "type": "ACTION", "title": "Reorder request ready to send",
+                        "message": f"{r.request_no}: confirm and send {r.requested_qty} {r.product.unit} of {r.product.product_name} to a supplier."})
+        elif r.status == "DELIVERED":
+            out.append({"key": f"deliv:{r.id}", "type": "ACTION", "title": "Confirm received stock",
                         "message": f"{r.request_no}: supplier delivered {r.supplied_qty} {r.product.unit} of {r.product.product_name}."})
         elif r.status in ("ACCEPTED", "DISPATCHED", "REJECTED"):
-            out.append({"type": "INFO", "title": f"Supplier {r.status.lower()}", "message": f"{r.request_no} ({r.product.product_name}) is {r.status}."})
+            out.append({"key": f"st:{r.id}:{r.status}", "type": "INFO", "title": f"Supplier {r.status.lower()}", "message": f"{r.request_no} ({r.product.product_name}) is {r.status}."})
         elif r.status == "RECEIVED" and r.due_amount > 0:
-            out.append({"type": "PAYMENT", "title": "Payment due", "message": f"{r.request_no}: Rs. {r.due_amount} is still to be paid."})
+            out.append({"key": f"due:{r.id}:{r.due_amount}", "type": "PAYMENT", "title": "Payment due", "message": f"{r.request_no}: Rs. {r.due_amount} is still to be paid."})
     return out
 
 
 def supplier_alerts(supplier):
     out = []
-    for r in ReorderRequest.objects.filter(product__supplier=supplier).select_related("product", "product__owner"):
+    for r in ReorderRequest.objects.filter(product__supplier=supplier, status__in=SUPPLIER_VISIBLE).select_related("product", "product__owner"):
         shop = r.product.owner.shop_name
         if r.status == "PENDING":
-            out.append({"type": "ACTION", "title": "New reorder request", "message": f"{r.request_no}: {shop} needs {r.requested_qty} {r.product.unit} of {r.product.product_name}."})
+            out.append({"key": f"new:{r.id}", "type": "ACTION", "title": "New reorder request", "message": f"{r.request_no}: {shop} needs {r.requested_qty} {r.product.unit} of {r.product.product_name}."})
         elif r.status == "RECEIVED" and r.due_amount > 0:
-            out.append({"type": "PAYMENT", "title": "Payment pending", "message": f"{r.request_no}: {shop} still owes Rs. {r.due_amount}."})
+            out.append({"key": f"owed:{r.id}:{r.due_amount}", "type": "PAYMENT", "title": "Payment pending", "message": f"{r.request_no}: {shop} still owes Rs. {r.due_amount}."})
     for p in SupplierPayment.objects.filter(request__product__supplier=supplier, supplier_confirmed=False).select_related("request__product__owner"):
-        out.append({"type": "ACTION", "title": "Confirm payment received", "message": f"{p.payment_no}: Rs. {p.amount_paid} from {p.request.product.owner.shop_name}."})
+        out.append({"key": f"conf:{p.id}", "type": "ACTION", "title": "Confirm payment received", "message": f"{p.payment_no}: Rs. {p.amount_paid} from {p.request.product.owner.shop_name}."})
     return out

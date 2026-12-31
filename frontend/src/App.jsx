@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, Navigate, NavLink, Route, Routes, useNavigate } from "react-router-dom";
-import { api } from "./api";
+import { api, DEMO } from "./api";
 import { HOME, useAuth } from "./auth";
+import { getRead } from "./alertsRead";
 import { Login, Register } from "./pages/Auth.jsx";
 import { OwnerDashboard, OwnerProducts, OwnerReorders, OwnerReports, OwnerStock } from "./pages/Owner.jsx";
 import { AlertsPage } from "./pages/Alerts.jsx";
@@ -38,20 +39,25 @@ function SearchBox() {
 function Layout({ children }) {
   const { user, logout } = useAuth();
   const [open, setOpen] = useState(false);
-  const [count, setCount] = useState(0);
+  const [items, setItems] = useState([]);                 // all alerts from the server
+  const [read, setRead] = useState(() => getRead(user));     // keys the user marked as read (kept in the browser)
+  const count = items.filter((a) => !read.has(a.key)).length;   // the bell shows only UNREAD alerts
   const nav = useNavigate();
   useEffect(() => {
-    const load = () => api.get("/alerts/").then((r) => setCount(r.data.count)).catch(() => {});
+    const load = () => api.get("/alerts/").then((r) => setItems(r.data.results)).catch(() => {});
+    const sync = () => setRead(getRead(user));
     load();
+    window.addEventListener("alerts-read", sync);
     const t = setInterval(load, 20000);
-    return () => clearInterval(t);
-  }, []);
+    return () => { clearInterval(t); window.removeEventListener("alerts-read", sync); };
+  }, [user]);
   const bell = (
     <Link to="/alerts" className="text-white position-relative"><i className="bi bi-bell fs-5" />
       {count > 0 && <span className="badge bg-danger rounded-pill position-absolute top-0 start-100 translate-middle">{count}</span>}</Link>
   );
   return (
     <>
+      {DEMO && <div className="bg-warning text-dark text-center small py-1">DEMO MODE: sample data kept in your browser, no backend needed. Refresh the page to reset it.</div>}
       <nav className="navbar navbar-expand-lg navbar-dark bg-primary sticky-top">
         <div className="container-fluid">
           <Link className="navbar-brand" to={HOME[user.role]}><i className="bi bi-box-seam me-1" />SmartStock</Link>
