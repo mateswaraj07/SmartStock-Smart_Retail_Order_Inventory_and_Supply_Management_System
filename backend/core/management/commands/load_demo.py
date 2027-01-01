@@ -1,27 +1,24 @@
 """python manage.py load_demo
 Creates 2 shop owners, 3 suppliers, products, bags and a complete restock + payment story.
 It uses the same services as the app, so the data is consistent."""
-from decimal import Decimal
-
 from django.contrib.auth.hashers import make_password
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
 from core import services
-from core.models import Master, Product, ReorderRequest, ShopOwner, Supplier
-from core.seed import seed_master
+from core.models import Product, ShopOwner, Supplier
 
 PASSWORD = "Demo@12345"
 # name, category, selling price, cost price, unit, minimum, reorder qty, supplier index, bag sizes
 PRODUCTS = [
-    ("Sugar", "GROCERY", 45, 36, "KG", 20, 50, 0, [30, 30, 30]),
-    ("Rice", "GROCERY", 60, 48, "KG", 20, 50, 0, [25, 25]),
-    ("Wheat", "GROCERY", 38, 30, "KG", 20, 40, 2, [25, 25]),
-    ("Dal", "GROCERY", 120, 96, "KG", 15, 30, 2, [20, 20]),
-    ("Salt", "GROCERY", 20, 16, "KG", 10, 25, 0, [25]),
-    ("Cooking Oil", "OIL", 150, 120, "LITRE", 15, 30, 1, [20, 20]),
-    ("Tea", "BEVERAGES", 90, 72, "PACK", 10, 20, 1, [30]),
-    ("Biscuits", "SNACKS", 10, 8, "PACK", 20, 60, 1, [100]),
+    ("Sugar", "Grocery", 45, 36, "KG", 20, 50, 0, [30, 30, 30]),
+    ("Rice", "Grocery", 60, 48, "KG", 20, 50, 0, [25, 25]),
+    ("Wheat", "Grocery", 38, 30, "KG", 20, 40, 2, [25, 25]),
+    ("Dal", "Grocery", 120, 96, "KG", 15, 30, 2, [20, 20]),
+    ("Salt", "Grocery", 20, 16, "KG", 10, 25, 0, [25]),
+    ("Cooking Oil", "Oil", 150, 120, "LITRE", 15, 30, 1, [20, 20]),
+    ("Tea", "Beverages", 90, 72, "PACK", 10, 20, 1, [30]),
+    ("Biscuits", "Snacks", 10, 8, "PACK", 20, 60, 1, [100]),
 ]
 
 
@@ -30,7 +27,6 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **opts):
-        seed_master()
         if ShopOwner.objects.exists():
             self.stdout.write("Demo data already loaded.")
             return
@@ -44,13 +40,21 @@ class Command(BaseCommand):
                                          shop_name=shop, shop_address=f"Main Road, {city}", city=city)
             owners.append(o)
             for (name, cat, price, cost, unit, mn, ro, si, bags) in PRODUCTS:
-                p = Product.objects.create(owner=o, supplier=suppliers[si], category=Master.objects.get(master_type="PRODUCT_CATEGORY", master_code=cat),
-                                           product_name=name, selling_price=price, cost_price=cost, unit=unit, min_stock=mn, reorder_qty=ro)
+                p = Product.objects.create(owner=o, supplier=suppliers[si], category=cat, product_name=name, selling_price=price,
+                                           cost_price=cost, unit=unit, min_stock=mn, reorder_qty=ro)
                 for q in bags:
                     services.add_bag(p, q, "STOCK_ADJUSTMENT", "Opening stock")
 
         smart = owners[0]
         P = lambda owner, name: Product.objects.get(owner=owner, product_name=name)
+
+        # def send(req):
+        #     """What the owner does on screen: confirm the draft and send it to the product's supplier."""
+        #     services.confirm_request(req, req.product.supplier_id)
+        def send(req):
+            """Confirm the draft and send it to the product's supplier."""
+            services.confirm_request(req, req.product.supplier_id)
+            req.refresh_from_db()
 
         def supply(req, rate, supplied):
             services.supplier_action(req, "accept", unit_rate=rate)
@@ -59,20 +63,24 @@ class Command(BaseCommand):
 
         # 1) Rice: received in full, part paid in cash, supplier confirmed
         r = services.create_reorder(P(smart, "Rice"), 50)
+        send(r)
         supply(r, 48, 50)
         services.receive_request(r, 50)
         services.confirm_payment(services.pay_supplier(r, 1000, "CASH"))
         # 2) Wheat: received less than requested, fully paid by UPI
         r = services.create_reorder(P(smart, "Wheat"), 40)
+        send(r)
         supply(r, 30, 40)
         services.receive_request(r, 38)
         r.refresh_from_db()
         services.pay_supplier(r, r.bill_amount, "UPI", "UPI-4455667788")
         # 3) Dal: delivered by the supplier, waiting for the owner to confirm what was received
         r = services.create_reorder(P(smart, "Dal"), 30)
+        send(r)
         supply(r, 96, 30)
-        # 4) Sugar falls below the minimum, so the system creates a request by itself
+        # 4) Sugar falls below the minimum, so the system creates a DRAFT request by itself.
+        #    It stays a draft until the owner confirms it (try it on the Reorders screen).
         services.adjust_stock(P(smart, "Sugar"), -72, "COUNT_DIFFERENCE", "Stock count after festival rush")
-        # 5) Salt at the second shop falls below the minimum
+        # 5) Salt at the second shop falls below the minimum: another automatic draft
         services.adjust_stock(P(owners[1], "Salt"), -17, "DAMAGE", "Water damage in storage")
         self.stdout.write(self.style.SUCCESS(f"Demo data loaded. Every demo password is: {PASSWORD}"))
