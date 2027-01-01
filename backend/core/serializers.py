@@ -1,25 +1,18 @@
 from rest_framework import serializers
 
 from . import services
-from .models import Bag, Master, Product, ReorderRequest, StockTransaction, SupplierPayment
-
-
-class MasterSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Master
-        fields = ["id", "master_type", "master_code", "master_value"]
+from .models import Bag, Product, ReorderRequest, StockTransaction, SupplierPayment
 
 
 class ProductSerializer(serializers.ModelSerializer):
-    category_name = serializers.CharField(source="category.master_value", read_only=True, default="")
     supplier_name = serializers.CharField(source="supplier.company_name", read_only=True, default="")
     total_stock = serializers.SerializerMethodField()
     stock_status = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
-        fields = ["id", "product_name", "category", "category_name", "selling_price", "cost_price", "unit", "min_stock",
-                  "reorder_qty", "supplier", "supplier_name", "is_active", "total_stock", "stock_status"]
+        fields = ["id", "product_name", "category", "selling_price", "cost_price", "unit", "min_stock", "reorder_qty",
+                  "supplier", "supplier_name", "is_active", "total_stock", "stock_status"]
 
     def get_total_stock(self, p):
         return services.total_stock(p)
@@ -28,13 +21,11 @@ class ProductSerializer(serializers.ModelSerializer):
         return services.stock_level(p)
 
     def validate_unit(self, v):
-        services.check_master("UNIT", v, "unit")
+        services.check_choice(v, services.UNITS, "unit", "unit")
         return v
 
     def validate_category(self, v):
-        if v is not None and v.master_type != "PRODUCT_CATEGORY":
-            raise serializers.ValidationError("Choose a product category.")
-        return v
+        return (v or "").strip()
 
     def validate(self, d):
         if d.get("selling_price") is not None and d["selling_price"] <= 0:
@@ -69,6 +60,7 @@ class RequestSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.product_name")
     unit = serializers.CharField(source="product.unit")
     shop_name = serializers.CharField(source="product.owner.shop_name")
+    supplier = serializers.IntegerField(source="product.supplier_id", read_only=True)
     supplier_name = serializers.CharField(source="product.supplier.company_name", default="")
     bill_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
@@ -77,7 +69,7 @@ class RequestSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ReorderRequest
-        fields = ["id", "request_no", "product", "product_name", "unit", "shop_name", "supplier_name", "request_date", "status",
+        fields = ["id", "request_no", "product", "product_name", "unit", "shop_name", "supplier", "supplier_name", "request_date", "status",
                   "requested_qty", "supplied_qty", "received_qty", "unit_rate", "bill_amount", "amount_paid", "due_amount", "payment_status"]
 
 
